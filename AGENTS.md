@@ -19,6 +19,8 @@
 
 ## Ejecución del bot y VPN
 
+- **En testnet siempre se prueba lo último implementado que irá a producción** (actualmente `MULTITF_LIVE=1` / estrategia vigente `2d+3e+11b`, activa por defecto en `binance-research/config.py` y `.env`). Nunca dejes el bot corriendo en el modo clásico heredado salvo que el usuario lo pida expresamente.
+- Cada vez que se implemente una mejora o nueva estrategia candidata a producción, déjala **activa por defecto** (en código y en `.env`) y verifica antes de recomendar `npm run dev` que realmente arrancará esa versión.
 - El usuario usa VPN. Mientras la VPN está activa, las llamadas a Binance (testnet incluida) pueden fallar, y el asistente no puede correr el bot ni probar conexiones con Binance.
 - Para ejecutar el bot contra la testnet, el usuario debe desactivar la VPN y lanzarlo manualmente (`npm run dev` o `npm run start:python` y `npm run start:node`).
 - Mientras el usuario lo corre así, el asistente no podrá usarse para esa parte: no pidas ni supongas que el asistente ejecutará el bot con Binance.

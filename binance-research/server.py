@@ -544,7 +544,7 @@ if __name__ == "__main__":
                 print(f"[MULTITF] AVISO: no hay paquetes mensuales en {MULTITF_MODELS_DIR}. Ejecuta multitf/retrain_monthly.py.")
         multitf.preseed_history()
 
-    if multitf is None:
+    if multitf is None and v3 is None:
         # 1. Sincronizar datos históricos (Solo el proceso maestro lo hace)
         sync_historical_data(ACTIVE_ROSTER)
 
@@ -553,8 +553,6 @@ if __name__ == "__main__":
 
         # 3. Precargar buffer con el historial inmediato
         pre_seed_engine(ACTIVE_ROSTER)
-    else:
-        engine = StrategyEngine()
 
     # 4. Iniciar ZMQ
     context = zmq.Context()

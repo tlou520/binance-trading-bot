@@ -77,9 +77,13 @@ META_SHADOW = True
 # de Bollinger. Sirve para medir ejecucion real (fills, comisiones, deslizamiento), no la calidad de la senal.
 V3_TESTNET = BINANCE_MARKET == "testnet" and os.environ.get("V3_TESTNET", "").strip().lower() in ("1", "true", "yes", "si")
 
-# Modo MULTITF_LIVE (estrategia vigente 2d+3e+11b en produccion/testnet): motor cross-sectional sincronizado
-# sobre las 6 monedas (1m -> 1h -> 1D), Maker-First, TP LIMIT nativo, Zero-Fee Rollover 72 h y riesgo MTM.
-MULTITF_LIVE = os.environ.get("MULTITF_LIVE", "").strip().lower() in ("1", "true", "yes", "si")
+# Modo MULTITF_LIVE (estrategia vigente 2d+3e+11b en produccion/testnet): activo por defecto (pon MULTITF_LIVE=0
+# en .env para volver al modo clasico). Motor cross-sectional sincronizado sobre las 6 monedas (1m -> 1h -> 1D),
+# Maker-First, TP LIMIT nativo, Zero-Fee Rollover 72 h y riesgo MTM.
+MULTITF_LIVE = (
+    not V3_TESTNET
+    and os.environ.get("MULTITF_LIVE", "1").strip().lower() in ("1", "true", "yes", "si")
+)
 MULTITF_ROSTER = ["BTCUSDT", "ETHUSDT", "BNBUSDT", "XRPUSDT", "SOLUSDT", "DOGEUSDT"]
 MULTITF_MODELS_DIR = os.environ.get(
     "MULTITF_MODELS_DIR",

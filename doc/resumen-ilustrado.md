@@ -12,7 +12,7 @@
 | Punto | Estado |
 |---|---|
 | **Estrategia vigente** | **`2d+3e+11b` Producción (`2d3e11b_bag5_mf`)**: etapa 9 + ensamble multi-semilla `bagged_8020` (5 semillas `y72`, 3 `y24`) + ejecución **Maker-First** + **TP LIMIT** nativo + **Zero-Fee Rollover 72 h** |
-| **Motor en vivo (Python + Node/TS)** | **Implementado y verificado** bajo `MULTITF_LIVE=1` con paridad 1:1 probada bit a bit frente al simulador horario (`test_prod_multitf.py` 5/5, `test/multitf-prod.test.ts` 8/8, suite total 143/143 Node + 58/58 Python) |
+| **Motor en vivo (Python + Node/TS)** | **Implementado, activo por defecto (`MULTITF_LIVE=1`) y verificado** con paridad 1:1 probada bit a bit frente al simulador horario (`test_prod_multitf.py` 5/5, `test/multitf-prod.test.ts` 8/8, suite total 143/143 Node + 58/58 Python) |
 | **Datos evaluados** | Velas exactas `1m` de Binance Spot: `2020-08-11` al `2026-12-13 16:00 UTC` (`main6`) y `2020-09-22` al `2026-12-13 16:00 UTC` (`reserve6`) |
 | **Resultado 48 meses (`main6`)** | **`+391,13 %`** (`$1 000 → $4 911,27 USDT`), **4/4 años positivos**, `368` ops, `WR 55,4 %`, `avg +2,753 %`, `99` rollovers, `DD mensual −6,70 %`, `DD horario MTM −17,21 %`, **`t/día = +3,66`** |
 | **Validación fuera de universo (`reserve6`)** | **`+143,11 %`** (`$1 000 → $2 431,13 USDT`), **4/4 años positivos**, `DD mensual −12,56 %`, **`t/día = +2,13`** en 6 monedas nunca usadas en el diseño (`ADA, LINK, AVAX, LTC, TRX, DOT`) |
