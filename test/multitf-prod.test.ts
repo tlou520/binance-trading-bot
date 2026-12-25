@@ -326,4 +326,51 @@ test('BinanceWSClient MULTITF_LIVE: BUY Maker-First + TP LIMIT nativo + ROLLOVER
     assert.equal(marketSells, 1);
     assert.equal(ws.getPosition('ETHUSDT'), undefined);
     assert.equal(brainCalls.includes('ledger_close'), true);
+    assert.equal(brainCalls.includes('multitf_buy_result'), true);
+});
+
+test('placeMakerFirstBuy: re-cotiza como Maker cuando el best bid sube dentro de la banda segura', async () => {
+    let bookCalls = 0;
+    const limitPrices: string[] = [];
+    let marketCalls = 0;
+    const { http } = makeMockHttp({
+        get: (url) => {
+            if (url.includes('exchangeInfo')) return EXCHANGE_INFO_ETH;
+            if (url.includes('bookTicker')) {
+                bookCalls++;
+                // Primer bid 3000.00, segundo sube +0.02 % (dentro de 0.05 % maxChasePct)
+                return bookCalls === 1
+                    ? { bidPrice: '3000.00', askPrice: '3000.20' }
+                    : { bidPrice: '3000.60', askPrice: '3000.80' };
+            }
+            if (url.includes('/v3/order')) {
+                return { orderId: 701, clientOrderId: 'M701', status: 'NEW', executedQty: '0', cummulativeQuoteQty: '0' };
+            }
+            return {};
+        },
+        post: (url) => {
+            if (url.includes('type=LIMIT_MAKER')) {
+                const m = /price=([0-9.]+)/.exec(url);
+                limitPrices.push(m?.[1] ?? '');
+                if (limitPrices.length === 1) {
+                    return { orderId: 701, clientOrderId: 'M701', status: 'NEW', executedQty: '0', cummulativeQuoteQty: '0', fills: [] };
+                }
+                return {
+                    orderId: 702, clientOrderId: 'M702', status: 'FILLED',
+                    executedQty: '0.0500', cummulativeQuoteQty: '150.03',
+                    fills: [{ price: '3000.60', qty: '0.0500', commission: '0.00018', commissionAsset: 'BNB' }],
+                };
+            }
+            marketCalls++;
+            throw new Error('no debe caer a MARKET si el requote lleno como Maker');
+        },
+        delete: () => ({ orderId: 701, status: 'CANCELED' }),
+    });
+    const rest = new BinanceRestClient(http, { sleep: async () => {} });
+    const exec = await rest.placeMakerFirstBuy('ETHUSDT', 150, 3000, {
+        timeoutMs: 20_000, pollMs: 2_000, maxChasePct: 0.0005, maxRequotes: 1,
+    });
+    assert.deepEqual(limitPrices, ['3000.00', '3000.60']);
+    assert.equal(marketCalls, 0);
+    assert.equal(exec.orderId, 702);
 });

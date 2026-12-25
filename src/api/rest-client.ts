@@ -524,9 +524,11 @@ export class BinanceRestClient {
     }
 
     /**
-     * Compra híbrida Maker-First (Sugerencia 3):
+     * Compra híbrida Maker-First (Sugerencias 3 y 8):
      * 1. Intenta entrar como Maker (LIMIT_MAKER Post-Only) al best bid durante hasta `timeoutMs` (25 s).
-     * 2. Si el precio se escapa > `maxChasePct` (0,05 %) o expira el tiempo, cancela el resto y completa
+     * 2. Si el best bid sube ligeramente dentro de `maxChasePct` mientras la orden sigue intacta (0 llenado)
+     *    y quedan >= 6 s, puede re-cotizar hasta `maxRequotes` veces para aumentar la tasa Maker real.
+     * 3. Si el precio se escapa > `maxChasePct` (0,05 %) o expira el tiempo, cancela el resto y completa
      *    con `marketBuy` (fallback taker), fusionando ambos tramos si hubo llenado parcial.
      */
     public async placeMakerFirstBuy(
@@ -537,6 +539,7 @@ export class BinanceRestClient {
             timeoutMs?: number;
             pollMs?: number;
             maxChasePct?: number;
+            maxRequotes?: number;
             clientOrderId?: string;
         } = {}
     ): Promise<Execution> {
@@ -544,8 +547,10 @@ export class BinanceRestClient {
         const timeoutMs = options.timeoutMs ?? 25_000;
         const pollMs = options.pollMs ?? 2_000;
         const maxChasePct = options.maxChasePct ?? 0.0005;
+        const maxRequotes = options.maxRequotes ?? (timeoutMs >= 10_000 ? 1 : 0);
         const baseCid = options.clientOrderId ?? newClientOrderId('BUY');
         const filters = await this.getSymbolFilters(key);
+        const tickNum = parseFloat(filters.tickSize) || 0;
 
         let bidPrice = refPrice;
         try {
@@ -555,7 +560,8 @@ export class BinanceRestClient {
             bidPrice = refPrice;
         }
 
-        const makerPriceNum = parseFloat(floorToStep(bidPrice, filters.tickSize));
+        const initialBidNum = parseFloat(floorToStep(bidPrice, filters.tickSize));
+        let makerPriceNum = initialBidNum;
         const makerQtyStr = floorToStep(quoteAmount / makerPriceNum, filters.stepSize);
         if (!isTradable(parseFloat(makerQtyStr), makerPriceNum, filters)) {
             return this.marketBuy(key, quoteAmount, refPrice, baseCid);
@@ -571,12 +577,13 @@ export class BinanceRestClient {
             throw error;
         }
 
-        const orderId = Number(orderResp.orderId);
+        let orderId = Number(orderResp.orderId);
         if (orderResp.status === 'FILLED') {
             return this.toExecution(orderResp, filters);
         }
 
         let elapsed = 0;
+        let requotes = 0;
         let lastOrder = orderResp;
         while (elapsed < timeoutMs) {
             const wait = Math.min(pollMs, timeoutMs - elapsed);
@@ -599,8 +606,33 @@ export class BinanceRestClient {
 
             try {
                 const book = await this.getBookTicker(key);
-                if (book.askPrice > makerPriceNum * (1 + maxChasePct)) {
+                if (book.askPrice > initialBidNum * (1 + maxChasePct)) {
                     break; // el precio se escapó: pasar al fallback taker
+                }
+                // Re-cotización Maker controlada si el best bid subió dentro de la banda segura y aún no hubo fill
+                const newBid = parseFloat(floorToStep(book.bidPrice, filters.tickSize));
+                if (
+                    requotes < maxRequotes &&
+                    (timeoutMs - elapsed) >= 6_000 &&
+                    lastOrder.status === 'NEW' &&
+                    parseFloat(lastOrder.executedQty ?? '0') === 0 &&
+                    newBid > makerPriceNum + tickNum * 0.5 &&
+                    newBid <= initialBidNum * (1 + maxChasePct)
+                ) {
+                    try {
+                        await this.cancelOrder(key, orderId);
+                        const rqQty = floorToStep(quoteAmount / newBid, filters.stepSize);
+                        const rqResp = await this.placeLimitOrder(key, 'BUY', rqQty, newBid, 'LIMIT_MAKER', newClientOrderId('BUY'));
+                        orderId = Number(rqResp.orderId);
+                        makerPriceNum = newBid;
+                        lastOrder = rqResp;
+                        requotes++;
+                        if (rqResp.status === 'FILLED') {
+                            return this.toExecution(rqResp, filters);
+                        }
+                    } catch (error: any) {
+                        if (isPostOnlyReject(error)) break;
+                    }
                 }
             } catch {
                 // sin bookTicker en este ciclo: seguir esperando el timeout

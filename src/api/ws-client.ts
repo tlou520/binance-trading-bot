@@ -254,6 +254,10 @@ export class BinanceWSClient {
     // Último mensaje, ping o pong del WebSocket (vigilancia de conexión muerta)
     private lastSocketActivityAt = 0;
     private watchdog: ReturnType<typeof setInterval> | null = null;
+    // Salud para el heartbeat horario: velas cerradas recibidas por símbolo desde el último informe y estado del socket
+    private closedKlineCount: Map<string, number> = new Map();
+    private socketOpen = false;
+    private reconnectCount = 0;
 
     /**
      * @param tradeQuoteUsdt USDT por operación por defecto. Lo da Python en el handshake (optimize.NOTIONAL_USDT).
@@ -488,6 +492,23 @@ export class BinanceWSClient {
         }
     }
 
+    /** Salud del WebSocket para el heartbeat. Con reset=true reinicia los contadores del periodo. */
+    public getHealth(reset = true) {
+        const health = {
+            socketOpen: this.socketOpen,
+            idleMs: this.lastSocketActivityAt ? Date.now() - this.lastSocketActivityAt : null,
+            reconnects: this.reconnectCount,
+            closedKlines: Object.fromEntries(this.closedKlineCount),
+            lastClosedOpenTime: Object.fromEntries(this.lastClosedOpenTime),
+            positions: [...this.activePositions.keys()],
+        };
+        if (reset) {
+            this.closedKlineCount = new Map();
+            this.reconnectCount = 0;
+        }
+        return health;
+    }
+
     public getPosition(symbol: string): Readonly<Position> | undefined {
         return this.activePositions.get(symbol);
     }
@@ -500,6 +521,7 @@ export class BinanceWSClient {
 
         ws.on('open', () => {
             console.log(`[WS] WebSocket connected to combined stream.`);
+            this.socketOpen = true;
             this.reconnectDelayMs = RECONNECT_MIN_MS;
             alive();
         });
@@ -522,6 +544,8 @@ export class BinanceWSClient {
         ws.on('error', (error: any) => console.error('[WS] Error:', error?.message ?? error));
         ws.on('close', () => {
             console.log('[WS] Connection closed.');
+            this.socketOpen = false;
+            this.reconnectCount++;
             this.scheduleReconnect();
         });
 
@@ -568,6 +592,7 @@ export class BinanceWSClient {
         const lastSent = this.lastClosedOpenTime.get(symbol);
         if (lastSent !== undefined && openTime <= lastSent) return;
         this.lastClosedOpenTime.set(symbol, openTime);
+        this.closedKlineCount.set(symbol, (this.closedKlineCount.get(symbol) ?? 0) + 1);
 
         const marketData = {
             open_time: openTime,
@@ -854,6 +879,9 @@ private async executePartialClose(
         // 0. Sin la fila PENDING no se compra: una compra no registrada quedaría huérfana si el proceso muere
         if (!(await this.ledgerPending(symbol, intent))) {
             this.pendingEntries.delete(symbol);
+            if (this.multitf?.enabled) {
+                await this.brain.ask('multitf_buy_result', { symbol, filled: false }).catch(() => {});
+            }
             this.handleOrderError(symbol, new Error('no se pudo registrar la compra pendiente en el ledger; no se envía'));
             return;
         }
@@ -872,6 +900,9 @@ private async executePartialClose(
                 // Rechazada (4xx) o no enviada: la orden no existe en Binance
                 this.pendingEntries.delete(symbol);
                 await this.ledgerCancel(symbol, intent.clientOrderId, `RECHAZADA: ${binanceError(error).msg}`);
+                if (this.multitf?.enabled) {
+                    await this.brain.ask('multitf_buy_result', { symbol, filled: false }).catch(() => {});
+                }
                 this.handleOrderError(symbol, error);
                 return;
             }
@@ -902,6 +933,9 @@ private async executePartialClose(
         if (!(exec.executedQty > 0)) {
             this.pendingEntries.delete(symbol);
             await this.ledgerCancel(symbol, intent.clientOrderId, `SIN EJECUTAR (${exec.status})`);
+            if (this.multitf?.enabled) {
+                await this.brain.ask('multitf_buy_result', { symbol, filled: false }).catch(() => {});
+            }
             console.log(`[ORDER FAILED] ${symbol}: la compra MARKET no se ejecutó (status ${exec.status}).`);
             this.notify(`❌ <b>ERROR DE ORDEN: ${symbol}</b>\nLa compra a mercado no se ejecutó (<i>${escapeHtml(exec.status)}</i>).`);
             this.orderCooldownUntil.set(symbol, Date.now() + ORDER_ERROR_COOLDOWN_MS);
@@ -948,6 +982,15 @@ private async executePartialClose(
         const ticks = this.pendingEntries.get(symbol) ?? [];
         this.pendingEntries.delete(symbol);
         this.activePositions.set(symbol, position);
+        if (this.multitf?.enabled) {
+            await this.brain.ask('multitf_buy_result', {
+                symbol,
+                filled: true,
+                fill_price: position.entryPrice,
+                qty: position.netQuantity,
+                quote_usdt: position.entryQuote,
+            }).catch(() => {});
+        }
 
         // 2b. En modo Maker-First con TP LIMIT nativo: colocar orden LIMIT de venta descansando en el libro
         if (intent.tpLimitNative && this.rest.placeTakeProfitLimit

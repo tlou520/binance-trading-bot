@@ -7,6 +7,7 @@ import { EarnManager } from './api/earn';
 import { config } from './config/env';
 import { parseBrainHandshake } from './brain-handshake';
 import { installProcessGuards } from './process-guards';
+import { Heartbeat } from './heartbeat';
 
 const telegram = new TelegramClient();
 // Ningún error asíncrono se pierde en silencio: se registra y se avisa, y el bot sigue vigilando sus posiciones
@@ -26,11 +27,12 @@ async function main() {
         console.warn("⚠️ No se pudo leer la hora del servidor de Binance:", error.response?.data || error.message);
     }
     
+    let usdtFree = 0;
     try {
         const accountInfo = await restClient.getAccountBalance();
         // omitZeroBalances: sin USDT el activo no aparece y cuenta como 0
         const usdtBalance = accountInfo.balances.find((b: any) => b.asset === 'USDT');
-        const usdtFree = parseFloat(usdtBalance?.free || '0');
+        usdtFree = parseFloat(usdtBalance?.free || '0');
 
         console.log("✅ REST API Authentication successful.");
         console.log(`💵 Available Balance: ${usdtFree.toFixed(2)} USDT`);
@@ -65,16 +67,24 @@ async function main() {
     let feePerSide: number | null;
     let v3Testnet: boolean;
     let multitfLive: boolean | undefined;
+    let multitfCapitalUsdt: number | undefined;
     let bnbAutoTopUpUsdt: number | undefined;
     try {
-        ({ notionalUsdt: tradeQuoteUsdt, klineInterval, payFeesWithBnb, feePerSide, v3Testnet, multitfLive, bnbAutoTopUpUsdt } =
+        ({ notionalUsdt: tradeQuoteUsdt, klineInterval, payFeesWithBnb, feePerSide, v3Testnet, multitfLive, multitfCapitalUsdt, bnbAutoTopUpUsdt } =
             parseBrainHandshake(await brain.ask('market'), config.MARKET));
     } catch (error: any) {
         console.error(`❌ ${error.message}`);
         await telegram.sendMessage(`❌ <b>ERROR CRÍTICO:</b> ${escapeHtml(error.message)}`);
         process.exit(1);
     }
-    console.log(`💰 Tamaño por operación (backtest): ${tradeQuoteUsdt} USDT | Velas: ${klineInterval}`);
+    if (multitfLive) {
+        const effCap = multitfCapitalUsdt ? Math.min(usdtFree, multitfCapitalUsdt) : usdtFree;
+        const slotEst = roster.length > 0 ? effCap / roster.length : effCap;
+        const capMode = multitfCapitalUsdt ? `tope ${multitfCapitalUsdt.toFixed(2)} USDT` : 'auto saldo libre';
+        console.log(`💰 Capital MULTITF_LIVE (${capMode}): ${effCap.toFixed(2)} USDT (~${slotEst.toFixed(2)} USDT/slot en ${roster.length} slots) | Velas: ${klineInterval}`);
+    } else {
+        console.log(`💰 Tamaño por operación (backtest): ${tradeQuoteUsdt} USDT | Velas: ${klineInterval}`);
+    }
 
     // Comisiones con BNB (PAY_FEES_WITH_BNB en el .env): el backtest las cobra al 0.075 %; se vigila que Binance también
     const bnb = new BnbFeeMonitor(restClient, message => { telegram.sendMessage(message).catch(() => {}); },
@@ -107,6 +117,27 @@ async function main() {
     if (multitfLive) console.log('🚀 Modo MULTITF_LIVE (2d+3e+11b): motor cross-sectional sincronizado 1m→1h→1D, Maker-First, TP LIMIT y Rollover 72h.');
     await wsClient.start();
 
+    // Sincronizar capital real USDT y posiciones verificadas en Binance con el motor Python MULTITF_LIVE
+    if (multitfLive) {
+        try {
+            const openSymbols = wsClient.getHealth(false).positions;
+            const synced = await brain.ask('multitf_sync_account', { free_usdt: usdtFree, open_symbols: openSymbols });
+            console.log(`🔄 [MULTITF] Cuenta sincronizada: cash=${synced?.cash ?? '?'} USDT | equity≈${synced?.equity_est ?? '?'} USDT | posiciones=${(synced?.positions ?? []).length}`);
+        } catch (error: any) {
+            console.warn('⚠️ [MULTITF] No se pudo sincronizar el balance real con Python:', error?.message ?? error);
+        }
+    }
+
+    // Heartbeat horario: estado en consola/log y aviso por Telegram si algo se detiene
+    const heartbeat = new Heartbeat({
+        getHealth: () => wsClient.getHealth(),
+        askStatus: () => brain.ask('multitf_status'),
+        notify: message => telegram.sendMessage(message),
+        roster,
+    });
+    heartbeat.start();
+    console.log('💓 Heartbeat activo: primer informe en 1 min y luego a los HH:02 UTC de cada hora.');
+
     // Notificación de encendido exitoso
     await telegram.sendMessage(`🟢 <b>BOT INICIADO</b>\nConectado al mercado con ${roster.length} activos (velas de ${klineInterval}).\n<i>Esperando señales del algoritmo...</i>`);
     
@@ -114,6 +145,7 @@ async function main() {
         console.log("\nShutting down bot...");
         await telegram.sendMessage("🔴 <b>BOT APAGADO</b>\nDesconexión manual o caída del servidor.");
         wsClient.close();
+        heartbeat.stop();
         earn.stop();
         process.exit(0);
     });

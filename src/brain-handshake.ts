@@ -10,6 +10,7 @@ export interface BrainHandshake {
     feePerSide: number | null;
     v3Testnet: boolean;      // modo V3_TESTNET: Python entrega las señales de la v3 (v3_poll) y el bot las opera en la testnet
     multitfLive?: boolean;   // modo MULTITF_LIVE: motor cross-sectional sincronizado 2d+3e+11b (1m -> 1h -> 1D)
+    multitfCapitalUsdt?: number; // tope opcional de capital asignado a MULTITF_LIVE (0 = auto saldo libre)
     bnbAutoTopUpUsdt?: number; // auto-recarga opcional de BNB en USDT (0 = apagado)
 }
 
@@ -32,12 +33,14 @@ export function parseBrainHandshake(response: any, expectedMarket: string): Brai
     }
     const fee = Number(response?.fee_per_side);
     const bnbTopUp = Number(response?.bnb_auto_topup_usdt ?? 0);
+    const multitfCap = Number(response?.multitf_capital_usdt ?? 0);
     return {
         market: response.market, notionalUsdt: notional, klineInterval: response.kline_interval,
         payFeesWithBnb: response?.pay_fees_with_bnb === true,
         feePerSide: response?.fee_per_side === undefined || !Number.isFinite(fee) ? null : fee,
         v3Testnet: response?.v3_testnet === true && expectedMarket === 'testnet',
         ...(response?.multitf_live === true ? { multitfLive: true } : {}),
+        ...(Number.isFinite(multitfCap) && multitfCap > 0 ? { multitfCapitalUsdt: multitfCap } : {}),
         ...(Number.isFinite(bnbTopUp) && bnbTopUp > 0 ? { bnbAutoTopUpUsdt: bnbTopUp } : {}),
     };
 }
