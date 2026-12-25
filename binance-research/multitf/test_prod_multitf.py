@@ -213,5 +213,74 @@ class TestModelBundleAndStats(unittest.TestCase):
         self.assertLessEqual(pbo["pbo"], 1.0)
 
 
+class TestProductionHardening(unittest.TestCase):
+    def test_1m_gap_recovery_on_reconnect(self):
+        """Recupera velas 1m perdidas tras desconexion WS antes de cerrar la hora."""
+        t0 = int(pd.Timestamp("2026-12-21 08:00:00").value // 10**6)
+        fetched_ranges = []
+
+        def fake_fetcher(pair, start_ms, end_ms):
+            fetched_ranges.append((pair, start_ms, end_ms))
+            out = []
+            cur = start_ms
+            while cur <= end_ms:
+                out.append((cur, 100.0, 101.0, 99.0, 100.5, 10.0, 6.0))
+                cur += 60_000
+            return out
+
+        eng = CrossSectionalPortfolioEngine(coins=["BTC"], gap_fetcher=fake_fetcher)
+        # Ingestar minutos 0..30
+        for m in range(31):
+            eng.ingest_1m("BTCUSDT", t0 + m * 60_000, 100.0, 101.0, 99.0, 100.5, 10.0, 6.0)
+        # Simular desconexion WS de 2 minutos (se pierden min 31 y 32) y llega min 33
+        eng.ingest_1m("BTCUSDT", t0 + 33 * 60_000, 100.0, 101.0, 99.0, 100.5, 10.0, 6.0)
+        self.assertEqual(len(fetched_ranges), 1)
+        self.assertEqual(fetched_ranges[0], ("BTCUSDT", t0 + 31 * 60_000, t0 + 32 * 60_000))
+        self.assertEqual(eng.gaps_recovered_1m, 2)
+        self.assertEqual(len(eng.aggregators["BTC"].cur_mins), 34)
+
+    def test_state_persistence_equity_sync_and_failed_buy_rollback(self):
+        """Persistencia atomica en disco + sincronizacion de capital real + rollback si falla orden."""
+        with tempfile.TemporaryDirectory() as td:
+            st_path = os.path.join(td, "multitf_state.json")
+            eng = CrossSectionalPortfolioEngine(coins=["BTC", "ETH"], state_path=st_path, capital_cap_usdt=600.0)
+            res = eng.sync_account_equity(free_usdt=10000.0, open_symbols=[])
+            self.assertEqual(res["cash"], 600.0)
+            self.assertTrue(os.path.exists(st_path))
+
+            # Simular posicion optimista abierta por el motor y reconciliacion con fill real
+            from prod_portfolio import OpenPosition
+            eng.cash -= 100.0
+            eng.positions["ETH"] = OpenPosition(
+                coin="ETH",
+                entry_time=pd.Timestamp("2026-12-21 10:00:00"),
+                original_entry_time=pd.Timestamp("2026-12-21 10:00:00"),
+                entry_price=3000.0,
+                qty=0.0333,
+                entry_notional=100.0,
+                tp_price=3360.0,
+                regime_kind=0,
+                atr_at_entry=0.01,
+                age_hours=5,
+                rollovers=1,
+            )
+            sync_ok = eng.reconcile_buy_result("ETHUSDT", filled=True, fill_price=3010.0, qty=0.0330, quote_usdt=99.33)
+            self.assertEqual(sync_ok["status"], "synced")
+
+            # Reiniciar motor desde disco y comprobar que conserva edad, rollovers y cash exacto
+            eng2 = CrossSectionalPortfolioEngine(coins=["BTC", "ETH"], state_path=st_path, capital_cap_usdt=600.0)
+            self.assertIn("ETH", eng2.positions)
+            self.assertEqual(eng2.positions["ETH"].age_hours, 5)
+            self.assertEqual(eng2.positions["ETH"].rollovers, 1)
+            self.assertAlmostEqual(eng2.positions["ETH"].entry_price, 3010.0)
+            self.assertAlmostEqual(eng2.cash, 500.67, places=2)
+
+            # Simular fallo de orden -> rollback devuelve el efectivo
+            rb = eng2.reconcile_buy_result("ETHUSDT", filled=False)
+            self.assertEqual(rb["status"], "reverted")
+            self.assertNotIn("ETH", eng2.positions)
+            self.assertAlmostEqual(eng2.cash, 600.0, places=2)
+
+
 if __name__ == "__main__":
     unittest.main()

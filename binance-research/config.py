@@ -89,6 +89,15 @@ MULTITF_MODELS_DIR = os.environ.get(
     "MULTITF_MODELS_DIR",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "multitf", "models"),
 )
+# Capital asignado a MULTITF_LIVE en USDT: 0 = sincronizar automaticamente con el saldo USDT libre en Binance.
+# Pon un tope explicito (ej. MULTITF_CAPITAL_USDT=300 en .env) para arrancar produccion con capital pequeno.
+MULTITF_CAPITAL_USDT = float(os.environ.get("MULTITF_CAPITAL_USDT", "0"))
+MULTITF_STATE_PATH = os.environ.get(
+    "MULTITF_STATE_PATH",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "orders", "multitf_state.json"),
+)
+# Opcional: URL REST alternativa para datos de mercado de MULTITF_LIVE (por defecto usa MARKET_DATA_REST_URL).
+MULTITF_DATA_REST_URL = os.environ.get("MULTITF_DATA_REST_URL", "").strip() or MARKET_DATA_REST_URL
 BNB_AUTO_TOPUP_USDT = float(os.environ.get("BNB_AUTO_TOPUP_USDT", "0"))
 # Parametros globales por defecto para custom_strategies/ (Modulos 1, 2 y 3)
 CUSTOM_INITIAL_CAPITAL = float(os.environ.get("CUSTOM_INITIAL_CAPITAL", "5000.0"))

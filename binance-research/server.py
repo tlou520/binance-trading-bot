@@ -17,7 +17,8 @@ from strategy_engine import StrategyEngine
 from meta_filter import BUFFER_CANDLES as META_BUFFER_CANDLES
 from download_data import sync_historical_data
 from config import (ACTIVE_ROSTER, BINANCE_MARKET, BNB_AUTO_TOPUP_USDT, KLINE_INTERVAL, KLINE_INTERVAL_MS,
-                    MARKET_DATA_REST_URL, MULTITF_LIVE, MULTITF_MODELS_DIR, MULTITF_ROSTER, PAY_FEES_WITH_BNB,
+                    MARKET_DATA_REST_URL, MULTITF_CAPITAL_USDT, MULTITF_DATA_REST_URL, MULTITF_LIVE,
+                    MULTITF_MODELS_DIR, MULTITF_ROSTER, MULTITF_STATE_PATH, PAY_FEES_WITH_BNB,
                     PRESEED_MARGIN, PRESEED_MIN, V3_TESTNET)
 
 sys.stdout.reconfigure(encoding='utf-8')
@@ -249,6 +250,8 @@ def handle_request(message: dict):
                 "v3_testnet": v3 is not None}
         if multitf is not None:
             resp["multitf_live"] = True
+            if MULTITF_CAPITAL_USDT > 0:
+                resp["multitf_capital_usdt"] = float(MULTITF_CAPITAL_USDT)
         if BNB_AUTO_TOPUP_USDT > 0:
             resp["bnb_auto_topup_usdt"] = float(BNB_AUTO_TOPUP_USDT)
         return resp
@@ -289,6 +292,60 @@ def handle_request(message: dict):
         except Exception as e:
             print(f"[MULTITF] Error en multitf_tp_filled: {e}")
             return {"status": "error", "message": str(e)}
+
+    elif req_type == "multitf_sync_account":
+        # Sincroniza saldo USDT libre y posiciones verificadas en Binance con el motor Python al arrancar
+        if multitf is None:
+            return {"status": "ignored"}
+        try:
+            payload = message.get("payload") or {}
+            return multitf.sync_account_equity(
+                free_usdt=float(payload.get("free_usdt", 0.0)),
+                open_symbols=payload.get("open_symbols") or [],
+            )
+        except Exception as e:
+            print(f"[MULTITF] Error en multitf_sync_account: {e}")
+            return {"status": "error", "message": str(e)}
+
+    elif req_type == "multitf_buy_result":
+        # Reconcilia el fill real de una compra Maker-First/Market (o revierte si fue rechazada)
+        if multitf is None:
+            return {"status": "ignored"}
+        try:
+            payload = message.get("payload") or {}
+            return multitf.reconcile_buy_result(
+                coin=str(payload.get("symbol", "")),
+                filled=bool(payload.get("filled", False)),
+                fill_price=float(payload.get("fill_price", 0.0)),
+                qty=float(payload.get("qty", 0.0)),
+                quote_usdt=float(payload.get("quote_usdt", 0.0)),
+            )
+        except Exception as e:
+            print(f"[MULTITF] Error en multitf_buy_result: {e}")
+            return {"status": "error", "message": str(e)}
+
+    elif req_type == "multitf_exit_result":
+        if multitf is None:
+            return {"status": "ignored"}
+        try:
+            payload = message.get("payload") or {}
+            return multitf.reconcile_exit_result(
+                coin=str(payload.get("symbol", "")),
+                proceeds_usdt=float(payload.get("proceeds_usdt", 0.0)),
+            )
+        except Exception as e:
+            print(f"[MULTITF] Error en multitf_exit_result: {e}")
+            return {"status": "error", "message": str(e)}
+
+    elif req_type == "multitf_status":
+        # Heartbeat horario de Node: estado del motor (solo lectura)
+        if multitf is None:
+            return {"enabled": False}
+        try:
+            return {"enabled": True, **multitf.status()}
+        except Exception as e:
+            print(f"[MULTITF] Error en multitf_status: {e}")
+            return {"enabled": True, "error": str(e)}
 
     elif req_type == "multitf_poll":
         if multitf is None:
@@ -531,7 +588,12 @@ if __name__ == "__main__":
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "multitf"))
         from live_engine import CrossSectionalPortfolioEngine
         shadow_csv = os.path.join(os.path.dirname(os.path.abspath(__file__)), "orders", "multitf_shadow.csv")
-        multitf = CrossSectionalPortfolioEngine(shadow_csv_path=shadow_csv)
+        multitf = CrossSectionalPortfolioEngine(
+            shadow_csv_path=shadow_csv,
+            state_path=MULTITF_STATE_PATH,
+            capital_cap_usdt=MULTITF_CAPITAL_USDT,
+            rest_url=MULTITF_DATA_REST_URL,
+        )
         if os.path.isdir(MULTITF_MODELS_DIR):
             months_avail = sorted(
                 d for d in os.listdir(MULTITF_MODELS_DIR)
@@ -542,7 +604,7 @@ if __name__ == "__main__":
                 print(f"[MULTITF] Modo MULTITF_LIVE activo (paquete {months_avail[-1]}): {', '.join(MULTITF_ROSTER)}")
             else:
                 print(f"[MULTITF] AVISO: no hay paquetes mensuales en {MULTITF_MODELS_DIR}. Ejecuta multitf/retrain_monthly.py.")
-        multitf.preseed_history()
+        multitf.preseed_history(rest_url=MULTITF_DATA_REST_URL)
 
     if multitf is None and v3 is None:
         # 1. Sincronizar datos históricos (Solo el proceso maestro lo hace)

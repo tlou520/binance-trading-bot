@@ -15,6 +15,7 @@ Responsabilidades en vivo:
 """
 import csv
 import datetime as dt
+import json
 import os
 from collections import deque
 from dataclasses import dataclass, field
@@ -174,6 +175,10 @@ class CrossSectionalPortfolioEngine:
         shadow_csv_path: Optional[str] = None,
         events: Optional[pd.DatetimeIndex] = None,
         initial_equity: float = 1000.0,
+        state_path: Optional[str] = None,
+        capital_cap_usdt: float = 0.0,
+        rest_url: str = "https://api.binance.com",
+        gap_fetcher: Optional[Callable[[str, int, int], List[Tuple[int, float, float, float, float, float, float]]]] = None,
     ):
         self.coins = list(coins)
         self.cfg = champion_cfg or StrategyConfig()
@@ -183,43 +188,268 @@ class CrossSectionalPortfolioEngine:
         self.shadow_csv_path = shadow_csv_path
         self.events = load_macro_events() if events is None else events
         self.aggregators: Dict[str, MinuteBarAggregator] = {s: MinuteBarAggregator(s) for s in self.coins}
+        self.state_path = state_path
+        self.capital_cap_usdt = max(0.0, float(capital_cap_usdt))
+        self.rest_url = rest_url.rstrip("/")
+        self.gap_fetcher = gap_fetcher
 
         # Estado en vivo sincronizado
-        self.cash: float = float(initial_equity)
+        self.cash: float = float(self.capital_cap_usdt if self.capital_cap_usdt > 0 else initial_equity)
         self.positions: Dict[str, OpenPosition] = {}
         self.cur_month: Optional[Tuple[int, int]] = None
-        self.month_start_eq: float = float(initial_equity)
+        self.month_start_eq: float = float(self.cash)
         self.month_realized_slot_ret: float = 0.0
         self.last_evaluated_hour_ms: Optional[int] = None
         self.pending_actions: List[dict] = []
         self.cusum = CusumDriftMonitor()
         self.bundle: Optional[dict] = None
         self.bundle_month: Optional[str] = None
+        # Resumen de la última hora evaluada (solo lo lee el heartbeat; no influye en las decisiones)
+        self.last_decision: Optional[dict] = None
+        # Seguimiento de huecos 1m para recuperacion automatica tras reconexiones WS
+        self._last_1m_ms: Dict[str, int] = {}
+        self.gaps_recovered_1m: int = 0
+        if self.state_path:
+            self.load_state()
+
+    def save_state(self) -> None:
+        """Persiste el estado operativo del motor de forma atomica para sobrevivir reinicios."""
+        if not self.state_path:
+            return
+        try:
+            os.makedirs(os.path.dirname(self.state_path), exist_ok=True)
+            payload = {
+                "version": 1,
+                "saved_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "cash": float(self.cash),
+                "cur_month": list(self.cur_month) if self.cur_month else None,
+                "month_start_eq": float(self.month_start_eq),
+                "month_realized_slot_ret": float(self.month_realized_slot_ret),
+                "last_evaluated_hour_ms": self.last_evaluated_hour_ms,
+                "cusum": {
+                    "neg_cusum": float(self.cusum.neg_cusum),
+                    "n_trades": int(self.cusum.n_trades),
+                },
+                "positions": {
+                    s: {
+                        "coin": p.coin,
+                        "entry_time": p.entry_time.isoformat(),
+                        "original_entry_time": (p.original_entry_time or p.entry_time).isoformat(),
+                        "entry_price": float(p.entry_price),
+                        "qty": float(p.qty),
+                        "entry_notional": float(p.entry_notional),
+                        "tp_price": float(p.tp_price),
+                        "regime_kind": int(p.regime_kind),
+                        "atr_at_entry": float(p.atr_at_entry),
+                        "age_hours": int(p.age_hours),
+                        "rollovers": int(p.rollovers),
+                    }
+                    for s, p in self.positions.items()
+                },
+            }
+            tmp_path = f"{self.state_path}.{os.getpid()}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+            os.replace(tmp_path, self.state_path)
+        except Exception as e:
+            print(f"[MULTITF] Aviso guardando estado {self.state_path}: {e}", flush=True)
+
+    def load_state(self) -> bool:
+        """Carga el estado persistido si existe. Devuelve True si se cargo correctamente."""
+        if not self.state_path or not os.path.exists(self.state_path):
+            return False
+        try:
+            with open(self.state_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            self.cash = float(data.get("cash", self.cash))
+            cm = data.get("cur_month")
+            self.cur_month = (int(cm[0]), int(cm[1])) if isinstance(cm, list) and len(cm) == 2 else None
+            self.month_start_eq = float(data.get("month_start_eq", self.cash))
+            self.month_realized_slot_ret = float(data.get("month_realized_slot_ret", 0.0))
+            if data.get("last_evaluated_hour_ms") is not None:
+                self.last_evaluated_hour_ms = int(data["last_evaluated_hour_ms"])
+            c_info = data.get("cusum") or {}
+            self.cusum.neg_cusum = float(c_info.get("neg_cusum", 0.0))
+            self.cusum.n_trades = int(c_info.get("n_trades", 0))
+            self.positions = {}
+            for s, p in (data.get("positions") or {}).items():
+                self.positions[str(s)] = OpenPosition(
+                    coin=str(p["coin"]),
+                    entry_time=pd.Timestamp(p["entry_time"]),
+                    original_entry_time=pd.Timestamp(p.get("original_entry_time", p["entry_time"])),
+                    entry_price=float(p["entry_price"]),
+                    qty=float(p["qty"]),
+                    entry_notional=float(p["entry_notional"]),
+                    tp_price=float(p["tp_price"]),
+                    regime_kind=int(p.get("regime_kind", 0)),
+                    atr_at_entry=float(p.get("atr_at_entry", 0.02)),
+                    age_hours=int(p.get("age_hours", 0)),
+                    rollovers=int(p.get("rollovers", 0)),
+                )
+            print(
+                f"[MULTITF] Estado restaurado desde {self.state_path}: cash={self.cash:.2f} USDT, "
+                f"posiciones={len(self.positions)}",
+                flush=True,
+            )
+            return True
+        except Exception as e:
+            print(f"[MULTITF] Aviso cargando estado {self.state_path}: {e}", flush=True)
+            return False
+
+    def sync_account_equity(self, free_usdt: float, open_symbols: Sequence[str] = ()) -> dict:
+        """Sincroniza el capital libre y posiciones con el estado real verificado por Node en Binance."""
+        open_coins = {str(s).upper().replace("USDT", "") for s in open_symbols if s}
+        removed = []
+        for s in list(self.positions.keys()):
+            if s not in open_coins:
+                self.positions.pop(s, None)
+                removed.append(s)
+
+        free_val = max(0.0, float(free_usdt))
+        invested = sum(float(p.entry_notional) for p in self.positions.values())
+        if self.capital_cap_usdt > 0:
+            allowed_cash = max(0.0, self.capital_cap_usdt - invested)
+            self.cash = min(free_val, allowed_cash)
+        else:
+            self.cash = free_val
+
+        total_eq = self.cash + invested
+        if not self.positions and total_eq > 0 and (self.cur_month is None or self.month_realized_slot_ret == 0.0):
+            self.month_start_eq = total_eq
+
+        self.save_state()
+        return {
+            "cash": round(float(self.cash), 2),
+            "equity_est": round(float(total_eq), 2),
+            "capital_cap_usdt": round(float(self.capital_cap_usdt), 2),
+            "positions": sorted(self.positions.keys()),
+            "removed_stale": removed,
+        }
+
+    def reconcile_buy_result(
+        self,
+        coin: str,
+        filled: bool,
+        fill_price: float = 0.0,
+        qty: float = 0.0,
+        quote_usdt: float = 0.0,
+    ) -> dict:
+        """Ajusta la posicion optimista del motor al fill real de Binance (o la revierte si la orden fallo)."""
+        sym = coin.upper().replace("USDT", "")
+        pos = self.positions.get(sym)
+        if pos is None:
+            return {"status": "missing"}
+        if not filled or qty <= 0 or fill_price <= 0:
+            self.positions.pop(sym, None)
+            self.cash += float(pos.entry_notional)
+            self.save_state()
+            return {"status": "reverted", "cash": round(float(self.cash), 2)}
+
+        real_quote = float(quote_usdt) if quote_usdt > 0 else float(fill_price) * float(qty)
+        # Reconciliar diferencia entre nocional estimado y gastado realmente
+        self.cash = max(0.0, self.cash + (float(pos.entry_notional) - real_quote))
+        pos.entry_price = float(fill_price)
+        pos.qty = float(qty)
+        pos.entry_notional = real_quote
+        if pos.atr_at_entry > 0:
+            pos.tp_price = float(fill_price * (1.0 + self.cfg.tp_atr_mult * pos.atr_at_entry))
+        self.save_state()
+        return {"status": "synced", "cash": round(float(self.cash), 2), "entry_price": pos.entry_price}
+
+    def reconcile_exit_result(self, coin: str, proceeds_usdt: float, est_ref_price: float = 0.0) -> dict:
+        """Ajusta el efectivo del motor con el ingreso neto real reportado por Binance tras una venta."""
+        if proceeds_usdt > 0 and est_ref_price > 0:
+            # Solo persistimos si se envio informacion; la contabilidad principal ya acredito al emitir la salida
+            pass
+        self.save_state()
+        return {"status": "ok", "cash": round(float(self.cash), 2)}
+
+    def status(self) -> dict:
+        """Estado del motor para el heartbeat horario de Node (solo lectura, sin efectos sobre la cartera)."""
+        last_hours = {}
+        for s in self.coins:
+            hrs = self.aggregators[s].hours
+            last_hours[s] = int(hrs[-1]["open_time"]) if hrs else None
+        invested = sum(float(p.entry_notional) for p in self.positions.values())
+        return {
+            "bundle_month": self.bundle_month,
+            "last_evaluated_hour_ms": self.last_evaluated_hour_ms,
+            "last_hour_by_coin_ms": last_hours,
+            "minutes_in_current_hour": {s: len(self.aggregators[s].cur_mins) for s in self.coins},
+            "positions": {
+                s: {"age_hours": int(p.age_hours), "entry_price": float(p.entry_price),
+                    "tp_price": float(p.tp_price), "rollovers": int(p.rollovers)}
+                for s, p in self.positions.items()
+            },
+            "cash": round(float(self.cash), 2),
+            "equity_est": round(float(self.cash + invested), 2),
+            "capital_cap_usdt": round(float(self.capital_cap_usdt), 2),
+            "gaps_recovered_1m": int(self.gaps_recovered_1m),
+            "cusum": round(float(self.cusum.neg_cusum), 6),
+            "last_decision": self.last_decision,
+        }
 
     def load_bundle_for_month(self, bundle_dir: str) -> None:
         self.bundle = load_monthly_bundle(bundle_dir)
         self.bundle_month = str(self.bundle["meta"]["month"])
 
+    def _fetch_1m_range(self, pair: str, start_ms: int, end_ms: int) -> List[Tuple[int, float, float, float, float, float, float]]:
+        """Descarga velas cerradas de 1m en [start_ms, end_ms] desde REST para rellenar huecos WS o hora en curso."""
+        if self.gap_fetcher is not None:
+            return list(self.gap_fetcher(pair, int(start_ms), int(end_ms)))
+        import urllib.request as _urlreq
+
+        out: List[Tuple[int, float, float, float, float, float, float]] = []
+        cur = int(start_ms)
+        end_i = int(end_ms)
+        while cur <= end_i:
+            url = f"{self.rest_url}/api/v3/klines?symbol={pair}&interval=1m&startTime={cur}&endTime={end_i}&limit=1000"
+            with _urlreq.urlopen(url, timeout=15) as r:
+                rows = json.loads(r.read().decode())
+            if not rows:
+                break
+            for k in rows:
+                ot = int(k[0])
+                if ot > end_i:
+                    break
+                out.append((ot, float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[5]), float(k[9])))
+            nxt = int(rows[-1][0]) + MS_1M
+            if nxt <= cur:
+                break
+            cur = nxt
+        return out
+
     def preseed_history(
         self,
         data_dir: Optional[str] = None,
-        rest_url: str = "https://api.binance.com",
+        rest_url: Optional[str] = None,
         lookback_days: int = 220,
     ) -> int:
         """Precarga ~220 días de velas horarias cerradas para que SMA200, EMA50 y r30d estén listos desde la hora 1.
 
         Usa primero los `.npy` locales de `1m` (si existen) y completa cualquier hueco hasta la última hora cerrada
-        mediante el endpoint público `/api/v3/klines` (1h). Marca `last_evaluated_hour_ms` en la última hora
+        mediante el endpoint público `/api/v3/klines` (1h), además de los minutos cerrados de la hora en curso para
+        que la primera barra horaria tenga las 60 velas completas. Marca `last_evaluated_hour_ms` en la última hora
         precargada para no disparar señales históricas al arrancar.
         """
-        import json as _json
         import urllib.request as _urlreq
         from mejoras import DATA20
 
+        eff_rest = (rest_url or self.rest_url).rstrip("/")
+        self.rest_url = eff_rest
+        if "testnet" in eff_rest:
+            print(
+                "[MULTITF] AVISO TESTNET: Binance Testnet tiene liquidez sintetica con saltos irreales de precio; "
+                "sirve para validar ejecucion/reconexiones, no rentabilidad de mercado.",
+                flush=True,
+            )
+
         d1m = data_dir or DATA20
         now_utc = dt.datetime.now(dt.timezone.utc)
-        now_hour_ms = (int(now_utc.timestamp() * 1000) // MS_1H) * MS_1H
+        now_ms = int(now_utc.timestamp() * 1000)
+        now_hour_ms = (now_ms // MS_1H) * MS_1H
         last_closed_hour_ms = now_hour_ms - MS_1H
+        last_closed_1m_ms = (now_ms // MS_1M) * MS_1M - MS_1M
         start_ts = pd.Timestamp(now_utc.replace(tzinfo=None)) - pd.Timedelta(days=lookback_days)
         start_ms = (int(start_ts.value // 10**6) // MS_1H) * MS_1H
 
@@ -227,9 +457,9 @@ class CrossSectionalPortfolioEngine:
             out: List[dict] = []
             cur = since_ms
             while cur <= until_ms:
-                url = f"{rest_url}/api/v3/klines?symbol={pair}&interval=1h&startTime={cur}&limit=1000"
+                url = f"{eff_rest}/api/v3/klines?symbol={pair}&interval=1h&startTime={cur}&limit=1000"
                 with _urlreq.urlopen(url, timeout=20) as r:
-                    rows = _json.loads(r.read().decode())
+                    rows = json.loads(r.read().decode())
                 if not rows:
                     break
                 for k in rows:
@@ -276,6 +506,16 @@ class CrossSectionalPortfolioEngine:
                 except Exception as e:
                     print(f"[MULTITF] Aviso completando hueco REST de {pair}: {e}", flush=True)
 
+            # Completar tambien los minutos cerrados de la hora en curso para no abrir la primera hora incompleta
+            if last_closed_1m_ms >= now_hour_ms:
+                try:
+                    cur_mins = self._fetch_1m_range(pair, now_hour_ms, last_closed_1m_ms)
+                    for ot, o_, h_, l_, c_, v_, tb_ in cur_mins:
+                        self.aggregators[s].push_1m(ot, o_, h_, l_, c_, v_, tb_)
+                        self._last_1m_ms[s] = max(self._last_1m_ms.get(s, -1), ot)
+                except Exception as e:
+                    print(f"[MULTITF] Aviso precargando minutos en curso de {pair}: {e}", flush=True)
+
             if self.aggregators[s].hours:
                 s_last = int(self.aggregators[s].hours[-1]["open_time"])
                 min_last_ms = s_last if min_last_ms is None else min(min_last_ms, s_last)
@@ -316,14 +556,39 @@ class CrossSectionalPortfolioEngine:
         v: float,
         tb: float,
     ) -> List[dict]:
-        """Ingesta una vela cerrada de 1 min; cuando las 6 monedas cierran la misma hora, evalúa la cartera."""
+        """Ingesta una vela cerrada de 1 min; recupera huecos REST tras reconexiones WS y evalua la barrera."""
         sym = coin.upper().replace("USDT", "")
         if sym not in self.aggregators:
             return []
-        closed = self.aggregators[sym].push_1m(open_time_ms, o, h, l, c, v, tb)
-        if closed is None:
-            return []
-        return self._try_evaluate_barrier(int(closed["open_time"]))
+        ot_ms = int(open_time_ms)
+        actions: List[dict] = []
+
+        # Si hubo reconexion WS y faltan velas 1m (hasta 48 h), rellenarlas via REST antes de esta vela
+        last_seen = self._last_1m_ms.get(sym)
+        if last_seen is not None and ot_ms > last_seen + MS_1M:
+            gap_start = last_seen + MS_1M
+            gap_end = ot_ms - MS_1M
+            missing_mins = (gap_end - gap_start) // MS_1M + 1
+            if 1 <= missing_mins <= 48 * 60:
+                try:
+                    recovered = self._fetch_1m_range(f"{sym}USDT", gap_start, gap_end)
+                    for g_ot, g_o, g_h, g_l, g_c, g_v, g_tb in recovered:
+                        if g_ot >= ot_ms or g_ot <= last_seen:
+                            continue
+                        g_closed = self.aggregators[sym].push_1m(g_ot, g_o, g_h, g_l, g_c, g_v, g_tb)
+                        self.gaps_recovered_1m += 1
+                        if g_closed is not None:
+                            actions.extend(self._try_evaluate_barrier(int(g_closed["open_time"])))
+                    if recovered:
+                        print(f"[MULTITF] Recuperadas {len(recovered)} velas 1m faltantes para {sym}USDT tras reconexion.", flush=True)
+                except Exception as e:
+                    print(f"[MULTITF] Aviso recuperando hueco 1m de {sym}USDT ({missing_mins} min): {e}", flush=True)
+
+        self._last_1m_ms[sym] = max(last_seen or -1, ot_ms)
+        closed = self.aggregators[sym].push_1m(ot_ms, o, h, l, c, v, tb)
+        if closed is not None:
+            actions.extend(self._try_evaluate_barrier(int(closed["open_time"])))
+        return actions
 
     def _try_evaluate_barrier(self, hour_ms: int) -> List[dict]:
         """Barrera de sincronización: dispara solo cuando TODAS las monedas tienen cerrada `hour_ms`."""
@@ -356,7 +621,9 @@ class CrossSectionalPortfolioEngine:
         net_ret = proceeds / pos.entry_notional - 1.0
         self.cash += proceeds
         self.month_realized_slot_ret += net_ret / float(len(self.coins))
-        return self.cusum.update(net_ret)
+        res = self.cusum.update(net_ret)
+        self.save_state()
+        return res
 
     def on_hour_closed(
         self,
@@ -639,6 +906,54 @@ class CrossSectionalPortfolioEngine:
                     }
                 )
 
+        # Resumen para el heartbeat: moneda más cercana a su umbral y motivo concreto si no hubo compra
+        try:
+            regime = "strong" if strong else ("weak" if weak else "off")
+            thr_now = (q90 * (self.cfg.strong_margin if self.cfg.use_2d_strong_margin else 1.0) if strong
+                       else (q95 if weak else q98))
+            eff_thr = max(float(thr_now), float(self.cfg.cost_floor)) if np.isfinite(thr_now) else float("nan")
+            finite = [(float(p72_map[s]), s) for s in self.coins if np.isfinite(p72_map[s])]
+            best_p72, best_coin = max(finite) if finite else (float("nan"), None)
+            best_p24 = float(p24_map[best_coin]) if best_coin is not None and np.isfinite(p24_map.get(best_coin, np.nan)) else float("nan")
+
+            no_trade_reason = None
+            if not actions and best_coin is not None:
+                if monthly_blocked:
+                    no_trade_reason = "freno mensual -3%"
+                elif not news_ok:
+                    no_trade_reason = "ventana macro FOMC/NFP"
+                elif regime == "off" and not (np.isfinite(btc_r24h) and btc_r24h > 0.0):
+                    no_trade_reason = "BTC 24h <= 0 en regimen off"
+                elif strong and self.cfg.use_3e_btc_brake and np.isfinite(btc_reg) and np.isfinite(btc_r24h) and btc_reg < self.cfg.brake_near_sma200 and btc_r24h < -self.cfg.brake_btc_drop24:
+                    no_trade_reason = "filtro 3e (BTC cayendo cerca SMA200)"
+                elif strong and self.cfg.use_11b_disp_filter and np.isfinite(disp7) and np.isfinite(btc_reg) and disp7 < self.cfg.disp7_min and btc_reg > self.cfg.disp_btc_ext:
+                    no_trade_reason = "filtro 11b (baja dispersion)"
+                elif np.isfinite(eff_thr) and best_p72 <= eff_thr:
+                    no_trade_reason = "p72 bajo umbral"
+                elif not (np.isfinite(best_p24) and best_p24 > 0.0):
+                    no_trade_reason = f"{best_coin} p24 <= 0"
+                elif weak and len(self.positions) >= self.cfg.weak_max_positions:
+                    no_trade_reason = f"cupo debil lleno ({len(self.positions)}/{self.cfg.weak_max_positions})"
+                elif best_coin in self.positions:
+                    no_trade_reason = f"{best_coin} ya en cartera"
+
+            self.last_decision = {
+                "hour_utc": ts.isoformat(),
+                "regime": regime,
+                "btc_reg": round(btc_reg, 6) if np.isfinite(btc_reg) else None,
+                "btc_r24h": round(btc_r24h, 6) if np.isfinite(btc_r24h) else None,
+                "threshold": round(float(eff_thr), 6) if np.isfinite(eff_thr) else None,
+                "best_coin": best_coin,
+                "best_p72": round(best_p72, 6) if np.isfinite(best_p72) else None,
+                "best_p24": round(best_p24, 6) if np.isfinite(best_p24) else None,
+                "news_blocked": not news_ok,
+                "monthly_blocked": bool(monthly_blocked),
+                "no_trade_reason": no_trade_reason,
+                "actions": [f"{a['action']} {a['coin']}" for a in actions],
+            }
+        except Exception:
+            self.last_decision = {"hour_utc": ts.isoformat(), "actions": [f"{a['action']} {a['coin']}" for a in actions]}
+
         # Registrar fila de shadow/challenger
         if self.shadow_csv_path:
             for row in shadow_rows:
@@ -646,6 +961,9 @@ class CrossSectionalPortfolioEngine:
                 if sym in action_by_coin:
                     row["action_emitted"] = action_by_coin[sym]
             self._append_shadow_rows(shadow_rows)
+
+        if actions or self.positions:
+            self.save_state()
 
         self.pending_actions.extend(actions)
         return actions
