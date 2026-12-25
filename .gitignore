@@ -6,6 +6,8 @@ binance-research/.venv/
 __pycache__/
 *.pyc
 orders/
+# Logs del bot en vivo (npm run dev -> logs/bot-AAAA-MM-DD.log, se borran solos a los 7 días)
+logs/
 binance-research/v3_research/klines/
 binance-research/v3_research/futures/
 binance-research/v3_research/tmp/
